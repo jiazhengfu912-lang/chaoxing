@@ -3,6 +3,8 @@ import sys
 from loguru import logger
 from tqdm import tqdm
 
+from api.log_redaction import redact_record
+
 tqdm_stream = sys.stderr
 
 # 日志缓冲区，用于在手动答题时缓存后台日志，答题结束后统一输出
@@ -33,6 +35,7 @@ def tqdm_sink(msg):
     tqdm_stream.flush()
 
 
+logger.configure(patcher=redact_record)
 logger.remove()
-logger.add(tqdm_sink, colorize=True, enqueue=True)
-logger.add("chaoxing.log", rotation="10 MB", level="TRACE")
+logger.add(tqdm_sink, colorize=True, enqueue=True, diagnose=False)
+logger.add("chaoxing.log", rotation="10 MB", level="TRACE", diagnose=False)
