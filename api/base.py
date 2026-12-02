@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-import functools
+import os
 import random
 import secrets
+import sqlite3
 import re
 import threading
 import time
@@ -16,12 +17,14 @@ from requests import RequestException
 from requests.adapters import HTTPAdapter
 from tenacity import retry, stop_after_attempt, wait_fixed, retry_if_exception
 from tqdm import tqdm
+from urllib3.util.retry import Retry
 
 from api.answer import Tiku, TikuManual
 from api.answer_check import cut
 from api.cipher import AESCipher
 from api.config import GlobalConst as gc
 from api.cookies import save_cookies, use_cookies
+from api.replay_progress import ReplayProgress
 from api.decode import (
     decode_course_list,
     decode_course_point,
@@ -35,6 +38,93 @@ def get_timestamp():
     return str(int(time.time() * 1000))
 
 
+_AUDIO_EXTENSIONS = frozenset({
+    ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".wma", ".opus", ".amr", ".ape", ".mid", ".midi",
+})
+
+
+def _has_audio_extension(name: str) -> bool:
+    if not name:
+        return False
+    clean_name = str(name).strip().split("?", 1)[0].split("#", 1)[0]
+    _, ext = os.path.splitext(clean_name)
+    return ext.lower() in _AUDIO_EXTENSIONS
+
+
+def infer_media_type(job: dict, media_info: Optional[dict] = None) -> Literal["Video", "Audio"]:
+    """根据任务属性或资源文件名推断媒体类型（Video 或 Audio）。"""
+    module = str(job.get("module", "") or "").strip().lower()
+    if "audio" in module:
+        return "Audio"
+    if _has_audio_extension(job.get("name", "")):
+        return "Audio"
+    if media_info and _has_audio_extension(media_info.get("filename", "")):
+        return "Audio"
+    return "Video"
+
+
+def _resolve_configured_proxy() -> Optional[str]:
+    """读取显式配置的代理地址；未配置时返回 None（即直连，忽略系统代理）。"""
+    proxy = os.environ.get("CHAOXING_PROXY", "").strip()
+    return proxy or None
+
+
+def _short_error(exc: BaseException, limit: int = 160) -> str:
+    """把 urllib3 那种超长多行报错压成一行，便于日志阅读。"""
+    text = " ".join(str(exc).split())
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+class ResilientSession(requests.Session):
+    """带连接级重试的会话。
+
+    两点与默认 Session 不同：
+    1. 默认 ``trust_env = False``，不读取系统/环境变量代理。超星是国内站点，
+       走本机代理（Clash 等）只会多一跳连接，且代理一挂任务就整体崩溃。
+       确需代理时通过配置项 proxy 或环境变量 CHAOXING_PROXY 显式指定。
+    2. 连接类异常会退避重试；若配置了代理且代理持续连不上，自动降级为直连。
+    """
+
+    def __init__(self, proxy: Optional[str] = None, timeout: float = 5.0, retries: int = 4):
+        super().__init__()
+        self.timeout = timeout
+        self.retries = retries
+        self.trust_env = False
+        self.proxy_url = proxy
+        self.proxies = {"http": proxy, "https": proxy} if proxy else {}
+        adapter_options = dict(
+            # 连接层只做少量快速重试，真正的退避交给下面的 request 重试逻辑，
+            # 避免一个死代理被 urllib3 连打 10 次把本机临时端口刷爆。
+            max_retries=Retry(total=2, connect=2, read=0, status=0, backoff_factor=0.2),
+            pool_connections=20,
+            pool_maxsize=20,
+        )
+        self.mount("https://", HTTPAdapter(**adapter_options))
+        self.mount("http://", HTTPAdapter(**adapter_options))
+
+    def request(self, method, url, **kwargs):
+        kwargs.setdefault("timeout", self.timeout)
+        delay = 1.0
+        for attempt in range(self.retries + 1):
+            try:
+                return super().request(method, url, **kwargs)
+            except requests.exceptions.ConnectionError as e:
+                if attempt >= self.retries:
+                    raise
+                logger.warning(
+                    f"网络连接失败({type(e).__name__}): {_short_error(e)}，"
+                    f"第 {attempt + 1}/{self.retries} 次重试"
+                )
+                if self.proxies:
+                    # 代理连不上（含 WinError 10048/10061）时不再死等，直接改直连
+                    self.proxies = {}
+                    logger.warning("代理连接异常，已自动切换为直连")
+                    continue
+                time.sleep(delay * random.uniform(0.8, 1.2))
+                delay = min(delay * 2, 30)
+        raise RuntimeError("请求重试逻辑异常结束")
+
+
 class SessionManager:
     _instance = None
     _login_lock = threading.Lock()
@@ -45,15 +135,26 @@ class SessionManager:
         return cls._instance
 
     def __init__(self):
-        self._session = requests.Session()
-        self._session.mount("https://", HTTPAdapter(max_retries=10))
-        self._session.mount("http://", HTTPAdapter(max_retries=10))
-        self._session.request = functools.partial(self._session.request, timeout=5)
-        # For debug purposes
-        # self._session.verify=False
-        self._session.headers.clear()
-        self._session.headers.update(gc.HEADERS)
-        self._session.cookies.update(use_cookies())
+        # __new__ 已经是单例，但 Python 每次 SessionManager() 都会再调用一次 __init__。
+        # 旧代码没有拦截，导致 SessionManager.get_session() 每调一次就新建一个 Session：
+        # 连接池无法复用 -> 每个请求都新建 TCP 连接 -> 长时间运行把本机临时端口耗光，
+        # 最终出现 WinError 10048 (Only one usage of each socket address)。
+        if getattr(self, "_initialized", False):
+            return
+        self._initialized = True
+        self._proxy_url = _resolve_configured_proxy()
+        self._session = self._build_session()
+
+    def _build_session(self) -> ResilientSession:
+        session = ResilientSession(proxy=self._proxy_url)
+        session.headers.clear()
+        session.headers.update(gc.HEADERS)
+        session.cookies.update(use_cookies())
+        if self._proxy_url:
+            logger.info(f"网络请求使用代理: {self._proxy_url}")
+        else:
+            logger.debug("网络请求直连（已忽略系统代理设置）")
+        return session
 
     @classmethod
     def get_instance(cls) -> Self:
@@ -63,6 +164,25 @@ class SessionManager:
     def get_session(cls) -> requests.Session:
         instance = cls.get_instance()
         return instance._session
+
+    @classmethod
+    def new_session(cls) -> ResilientSession:
+        """创建一个与主会话配置一致、但 cookie 独立的会话（登录校验等场景使用）。"""
+        instance = cls()
+        session = ResilientSession(proxy=instance._proxy_url)
+        session.headers.clear()
+        session.headers.update(gc.HEADERS)
+        return session
+
+    @classmethod
+    def set_proxy(cls, proxy: Optional[str]):
+        """重新设置代理，传空表示直连。"""
+        instance = cls()
+        proxy = (proxy or "").strip() or None
+        if proxy == instance._proxy_url:
+            return
+        instance._proxy_url = proxy
+        instance._session = instance._build_session()
 
     @classmethod
     def update_cookies(cls):
@@ -288,6 +408,7 @@ class Chaoxing:
         self.rollback_times = 0
         self.rate_limiter = RateLimiter(0.5)  # 其他接口速率限制比较松
         self.video_log_limiter = RateLimiter(2)  # 上报进度极其容易卡验证码，限制2s一次
+        self.replay_progress = ReplayProgress(kwargs.get("replay_progress_path"))
 
     def login(self, login_with_cookies=False):
         if login_with_cookies:
@@ -308,7 +429,7 @@ class Chaoxing:
                 logger.debug(f"获取当前登录用户名失败: {e}")
             return {"status": True, "msg": "登录成功"}
 
-        _session = requests.Session()
+        _session = SessionManager.new_session()
         _url = "https://passport2.chaoxing.com/fanyalogin"
         _data = {
             "fid": "-1",
@@ -355,8 +476,7 @@ class Chaoxing:
         if not session.cookies.get("_uid"):
             return False
 
-        test_session = requests.Session()
-        test_session.headers.update(gc.HEADERS)
+        test_session = SessionManager.new_session()
         test_session.cookies.update(session.cookies.get_dict())
 
         try:
@@ -415,7 +535,7 @@ class Chaoxing:
                 "query": "",
                 "superstarClass": 0,
             }
-            _resp = _session.post(_url, data=_data)
+            _resp = _session.post(_url, headers=_headers, data=_data)
             course_list += decode_course_list(_resp.text)
         return course_list
 
@@ -612,9 +732,9 @@ class Chaoxing:
             f"{_dtoken}"
         )
 
-        face_capture_enc = _job["videoFaceCaptureEnc"]
-        att_duration = _job["attDuration"]
-        att_duration_enc = _job["attDurationEnc"]
+        face_capture_enc = _job.get("videoFaceCaptureEnc", "")
+        att_duration = _job.get("attDuration", "")
+        att_duration_enc = _job.get("attDurationEnc", "")
 
         if face_capture_enc:
             params["videoFaceCaptureEnc"] = face_capture_enc
@@ -629,20 +749,32 @@ class Chaoxing:
             if res.status_code == 403 or '验证码' in res.text or 'validate' in res.text:
                 logger.warning("检测到验证码拦截，正在尝试自动通过验证码...")
                 try:
-                    from api.captcha import CxCaptcha
+                    from api.captcha import CxCaptcha, ocr_init
                     cookies_str = "; ".join([f"{k}={v}" for k, v in _session.cookies.items()])
                     ua = headers.get("User-Agent", gc.HEADERS.get("User-Agent"))
                     ocr_inst = getattr(self, '_ocr', None)
                     if ocr_inst is None:
-                        from api.captcha import ocr_init
                         ocr_inst = ocr_init()
                         if ocr_inst:
                             self._ocr = ocr_inst
-                    captcha_solver = CxCaptcha(user_agent=ua, cookies=cookies_str, ocr=ocr_inst)
+                    if ocr_inst is None:
+                        logger.warning("未启用验证码识别，跳过自动打码重试")
+                        return res
+                    captcha_solver = CxCaptcha(
+                        user_agent=ua,
+                        cookies=cookies_str,
+                        ocr=ocr_inst,
+                        session_obj=SessionManager.new_session(),
+                    )
                     solved = False
                     for attempt in range(3):
                         logger.info(f"第 {attempt + 1} 次尝试通关验证码...")
-                        if captcha_solver.try_pass():
+                        cap_img = captcha_solver.getCaptcha()
+                        if not cap_img:
+                            logger.warning("未获取到验证码图片，当前拦截可能非验证码，停止重试")
+                            break
+                        cap_token = captcha_solver.recognition(cap_img)
+                        if captcha_solver.submitCaptcha(cap_token):
                             logger.success("验证码通关成功！")
                             solved = True
                             break
@@ -669,9 +801,9 @@ class Chaoxing:
                 logger.info("非任务视频已观看完成: {}", _job.get("name", "未命名视频"))
             return bool(data.get("isPassed", False) or locally_finished), 200
 
-        rt = _job['rt']
+        rt = _job.get('rt', '')
         if not rt:
-            rt_search = re.search(r"-rt_([1d])", _job['otherinfo'])
+            rt_search = re.search(r"-rt_([1d])", _job.get('otherinfo', ''))
             if rt_search:
                 rt_char = rt_search.group(1)
                 rt = "0.9" if rt_char == "d" else "1"
@@ -686,6 +818,7 @@ class Chaoxing:
             for rt in [0.9, 1]:
                 resp = perform_request(rt)
                 if resp.status_code == 200:
+                    _job['rt'] = str(rt)
                     logger.trace(resp.text)
                     return parse_progress_result(resp)
                 elif resp.status_code == 403:
@@ -703,9 +836,10 @@ class Chaoxing:
 
         elif resp.status_code == 403:
             logger.debug(
-                "视频进度上报返回403, jobid={}, 摘要={}",
+                "视频进度上报返回403, jobid={}, dtype={}, 摘要={}",
                 _job.get("jobid"),
-                resp.text[:200],
+                _type,
+                " ".join(resp.text[:500].split()),
             )
 
             # 若出现两个rt参数都返回403的情况, 则跳过当前任务
@@ -715,8 +849,8 @@ class Chaoxing:
             return False, 403
 
         logger.error(f"未知错误: {resp.status_code}")
-        logger.error("请求url:", resp.url)
-        logger.error("请求头：", dict(_session.headers) | headers)
+        logger.error("请求url: {}", resp.url)
+        logger.error("请求头: {}", dict(_session.headers) | headers)
         return False, resp.status_code
 
     def _refresh_video_status(self, session: requests.Session, job: dict, _type: Literal["Video", "Audio"]) \
@@ -734,7 +868,7 @@ class Chaoxing:
             return None
 
         if resp.status_code != 200:
-            logger.debug("刷新视频状态返回码异常: {}" % resp.status_code)
+            logger.debug("刷新视频状态返回码异常: {}", resp.status_code)
             logger.debug(resp.text)
             return None
 
@@ -750,15 +884,16 @@ class Chaoxing:
         return None
 
     def _recover_after_forbidden(self, session: requests.Session, job: dict, _type: Literal["Video", "Audio"]):
-        SessionManager.update_cookies()
+        if not session.cookies.get("_uid"):
+            SessionManager.update_cookies()
         refreshed = self._refresh_video_status(session, job, _type)
-        if refreshed:
+        if refreshed and self._validate_cookie_session():
             return refreshed
 
         if SessionManager.relogin_if_needed(self):
             return self._refresh_video_status(session, job, _type)
 
-        return None
+        return refreshed
 
     @staticmethod
     def _close_pbar_safe(pbar_ref):
@@ -777,11 +912,24 @@ class Chaoxing:
 
         headers = gc.VIDEO_HEADERS if _type == "Video" else gc.AUDIO_HEADERS
         _info_url = f"https://mooc1.chaoxing.com/ananas/status/{_job['objectid']}?k={self.get_fid()}&flag=normal"
-        _video_info = _session.get(_info_url, headers=headers).json()
-
-        if _video_info["status"] != "success":
-            logger.error(f"Unknown status: {_video_info['status']}")
+        _info_resp = _session.get(_info_url, headers=headers)
+        if getattr(_info_resp, "status_code", 200) != 200:
+            logger.error("获取媒体状态失败: status={}", getattr(_info_resp, "status_code", "unknown"))
             return StudyResult.ERROR
+        try:
+            _video_info = _info_resp.json()
+        except ValueError as exc:
+            logger.error("解析媒体状态响应失败: {}", exc)
+            return StudyResult.ERROR
+
+        if _video_info.get("status") != "success":
+            logger.error(f"Unknown status: {_video_info.get('status')}")
+            return StudyResult.ERROR
+
+        if _type == "Video" and infer_media_type(_job, _video_info) == "Audio":
+            logger.info("根据资源元数据识别为音频任务，切换为 Audio 模式上报: {}", _job.get("name", ""))
+            _type = "Audio"
+            headers = gc.AUDIO_HEADERS
 
         _dtoken = _video_info["dtoken"]
 
@@ -789,11 +937,26 @@ class Chaoxing:
         _key = _video_info["key"]
 
         # Time in the real world: last_iter, gc.THRESHOLD
-        # Time in the video (can be scaled with the speed factor): duration, play_time, last_log_time, wait_time
+        # Video progress follows real elapsed time at original speed.
 
         duration = int(_video_info["duration"])
         play_time = 0 if _force_full_playback else int(_job["playTime"]) // 1000
-        last_log_time = 0
+        replay_key = None
+        if _force_full_playback:
+            if duration <= 0:
+                logger.error("视频时长无效，无法记录重看进度：{}", _job["name"])
+                return StudyResult.ERROR
+            replay_key = self.replay_progress.key(self.get_uid(), _course, _job, _job_info)
+            try:
+                play_time, completed = self.replay_progress.load(replay_key, duration)
+            except (OSError, sqlite3.Error) as exc:
+                logger.error("读取本地重看记录失败，停止当前视频以避免丢失进度：{}", exc)
+                return StudyResult.ERROR
+            if completed:
+                logger.info("本轮已重看完成，跳过：{}", _job["name"])
+                return StudyResult.SUCCESS
+            logger.info("全部重看模式：从本地检查点 {}s 继续观看：{}", play_time, _job["name"])
+        last_log_time = play_time if _force_full_playback else 0
         last_iter = time.time()
         wait_time = int(random.uniform(30, 90))
 
@@ -867,6 +1030,13 @@ class Chaoxing:
                     elif not passed and state != 200:
                         return StudyResult.ERROR
 
+                    if replay_key is not None and state == 200:
+                        try:
+                            self.replay_progress.save(replay_key, duration, int(play_time), passed)
+                        except (OSError, sqlite3.Error) as exc:
+                            logger.error("保存本地重看记录失败，停止当前视频以避免丢失进度：{}", exc)
+                            return StudyResult.ERROR
+
                     if play_time >= duration and not passed:
                         completion_retry += 1
                         if completion_retry >= max_completion_retry:
@@ -883,7 +1053,7 @@ class Chaoxing:
                     logger.trace("Progress logged")
 
                 # Uploading the progress takes time, we assume that the video is still playing in the background, this manually calculates the time elapsed
-                dt = (time.time() - last_iter) * _speed
+                dt = time.time() - last_iter
                 last_iter = time.time()
                 play_time = min(duration, play_time + dt)
 
@@ -943,7 +1113,8 @@ class Chaoxing:
             return StudyResult.SUCCESS
 
     def study_work(self, _course, _job, _job_info) -> StudyResult:
-        if self.tiku.DISABLE or not self.tiku:
+        if not self.tiku or self.tiku.DISABLE:
+            logger.info("题库未启用或不可用，跳过本章节做题")
             return StudyResult.SUCCESS
 
         _session = SessionManager.get_session()

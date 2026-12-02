@@ -68,7 +68,13 @@ class CxCaptcha:
         'submit': '/html/processVerify.ac'
     }
 
-    def __init__(self, user_agent: str, cookies: str, ocr: Optional[DdddOcr] = _MISSING):
+    def __init__(
+        self,
+        user_agent: str,
+        cookies: str,
+        ocr: Optional[DdddOcr] = _MISSING,
+        session_obj=None,
+    ):
         """
         初始化 CxCaptcha 实例。
 
@@ -76,11 +82,13 @@ class CxCaptcha:
             user_agent (str): 用户代理字符串。
             cookies (str): 会话 cookies。
             ocr (DdddOcr, optional): 已初始化的 DdddOcr 对象。如果未提供则自动初始化；如果显式传入 None 则禁用 OCR。据DdddOcr官方说明，每次初始化和初始化后的首次识别速度都非常慢，所以推荐传入一个现成的DdddOcr对象实现复用。
+            session_obj (requests.Session, optional): 自定义会话对象，便于继承直连或代理配置。
         """
 
         self.user_agent = user_agent
         self.cookies = cookies
-        self.s = session()
+        self.s = session_obj if session_obj is not None else session()
+        self.s.trust_env = False
         self.s.headers.update({
             'User-Agent': self.user_agent,
             'Cookie': self.cookies,
@@ -100,8 +108,9 @@ class CxCaptcha:
         api = self.host + self.api['get']
         random_t = randint(0, 2147483647)
 
-        res = self.s.get(api, params={'t': random_t})
-        if res.status_code == 200 and res.headers['Content-Type'] == 'image/png':
+        res = self.s.get(api, params={'t': random_t}, timeout=8)
+        content_type = res.headers.get('Content-Type', '').lower()
+        if res.status_code == 200 and content_type.startswith('image/png'):
             return res.content
         else:
             # 提供的Cookies或UA存在问题，导致未能正常获取验证码内容
@@ -122,11 +131,9 @@ class CxCaptcha:
             'ucode': cap_token,
             'app': 0
         }
-        res = self.s.get(api, params=params)
-        if res.status_code == 302:
-            return True
-        else:
-            return False
+        # 禁止自动跟随重定向，否则 302 会被 requests 跟随成 200，导致永远判定失败
+        res = self.s.get(api, params=params, allow_redirects=False, timeout=8)
+        return res.status_code in (301, 302, 303, 307, 308)
 
     def recognition(self, img: bytes) -> str:
         """

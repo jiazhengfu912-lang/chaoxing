@@ -2,6 +2,7 @@
 import argparse
 import configparser
 import enum
+import re
 import sys
 import threading
 import time
@@ -9,8 +10,8 @@ import traceback
 from dataclasses import dataclass
 from typing import Any
 from tqdm import tqdm
-from api.answer import Tiku
-from api.base import Chaoxing, Account, StudyResult
+from api.answer import Tiku, DummyTiku
+from api.base import Chaoxing, Account, StudyResult, SessionManager, infer_media_type
 from api.exceptions import LoginError, InputFormatError
 from api.logger import logger
 from api.notification import Notification
@@ -53,19 +54,6 @@ def str_to_bool(value):
     return str(value).strip().lower() in {"1", "true", "yes", "y", "on"}
 
 
-def validate_jobs(value: Any) -> int:
-    """验证章节并发数，确保任务处理器至少启动一个工作线程。"""
-    if isinstance(value, bool):
-        raise InputFormatError("章节并发数必须是大于等于 1 的整数")
-    try:
-        jobs = int(value)
-    except (TypeError, ValueError) as e:
-        raise InputFormatError("章节并发数必须是大于等于 1 的整数") from e
-    if jobs < 1:
-        raise InputFormatError("章节并发数必须是大于等于 1 的整数")
-    return jobs
-
-
 def validate_video_mode(value: Any) -> str:
     """验证视频处理模式。"""
     mode = str(value or "normal").strip().lower()
@@ -75,67 +63,21 @@ def validate_video_mode(value: Any) -> str:
 
 
 def should_prompt_runtime_options() -> bool:
-    """仅无参数启动时，在登录后显示任务与播放速度选择。"""
+    """仅无参数启动时，在登录后显示视频模式和题库选择。"""
     return len(sys.argv) == 1
 
 
 def prompt_runtime_options(common_config: dict[str, Any]) -> None:
-    """在交互启动时选择章节并发数、播放速度和视频处理方式。"""
-    while True:
-        choice = input(
-            "\n请选择任务执行方式：\n"
-            "1. 单任务（一次只处理一个章节）\n"
-            "2. 多任务（同时处理多个章节）\n"
-            "请输入 1 或 2: "
-        ).strip()
-        if choice == "1":
-            common_config["jobs"] = 1
-            break
-        if choice == "2":
-            while True:
-                raw_jobs = input("请输入同时进行的章节数（>=2，直接回车使用 4）: ").strip()
-                if not raw_jobs:
-                    common_config["jobs"] = 4
-                    break
-                try:
-                    jobs = int(raw_jobs)
-                except ValueError:
-                    print("输入无效，请输入不小于 2 的整数。")
-                    continue
-                if jobs < 2:
-                    print("多任务模式的章节数不能小于 2。")
-                    continue
-                common_config["jobs"] = jobs
-                break
-            break
-        print("输入无效，请输入 1 或 2。")
-
-    while True:
-        choice = input("是否启用倍速播放？(y/n): ").strip().lower()
-        if choice in {"y", "yes", "是"}:
-            while True:
-                raw_speed = input("请输入播放倍速（1.0-2.0）: ").strip()
-                try:
-                    speed = float(raw_speed)
-                except ValueError:
-                    print("输入无效，请输入 1.0 到 2.0 之间的数字。")
-                    continue
-                if not 1.0 <= speed <= 2.0:
-                    print("播放倍速必须在 1.0 到 2.0 之间。")
-                    continue
-                common_config["speed"] = speed
-                break
-            break
-        if choice in {"n", "no", "否"}:
-            common_config["speed"] = 1.0
-            break
-        print("输入无效，请输入 y 或 n。")
+    """固定单任务原速，选择视频处理方式和是否使用题库。"""
+    common_config["jobs"] = 1
+    common_config["speed"] = 1.0
+    print("播放方式：单任务，原速 1.0x。")
 
     while True:
         choice = input(
             "请选择视频处理方式：\n"
             "1. 正常模式（只处理未完成视频，并从历史进度续播）\n"
-            "2. 全部重看（所有视频从 0 秒开始完整观看）\n"
+            "2. 全部重看（忽略平台历史进度，支持本地断点继续）\n"
             "请输入 1 或 2: "
         ).strip()
         if choice == "1":
@@ -146,12 +88,34 @@ def prompt_runtime_options(common_config: dict[str, Any]) -> None:
             break
         print("输入无效，请输入 1 或 2。")
 
+    common_config["reset_replay_progress"] = False
+    if common_config["video_mode"] == "replay_all":
+        while True:
+            choice = input(
+                "请选择重看进度：\n"
+                "1. 继续上一次重看（默认，无记录的视频从 0 秒开始）\n"
+                "2. 重新开始本轮（清除本账号所选课程的本地重看记录）\n"
+                "请输入 1 或 2，直接回车继续: "
+            ).strip()
+            if choice in {"", "1", "2"}:
+                common_config["reset_replay_progress"] = choice == "2"
+                break
+            print("输入无效，请输入 1 或 2。")
+
+    while True:
+        choice = input("是否使用题库做题？(y/n，直接回车不使用): ").strip().lower()
+        if choice in {"y", "yes", "是"}:
+            common_config["use_tiku"] = True
+            break
+        if choice in {"", "n", "no", "否"}:
+            common_config["use_tiku"] = False
+            break
+        print("输入无效，请输入 y 或 n。")
+
     logger.info(
-        "已选择 {}模式，并发章节数: {}，播放速度: {}x，视频处理: {}",
-        "单任务" if common_config["jobs"] == 1 else "多任务",
-        common_config["jobs"],
-        common_config["speed"],
-        "全部从头重看" if common_config["video_mode"] == "replay_all" else "正常续播",
+        "单任务原速播放，视频处理: {}，使用题库: {}",
+        "全部重看（本地记忆）" if common_config["video_mode"] == "replay_all" else "正常续播",
+        "是" if common_config["use_tiku"] else "否",
     )
 
 
@@ -170,19 +134,25 @@ def parse_args():
     parser.add_argument("-u", "--username", type=str, default=None, help="手机号账号")
     parser.add_argument("-p", "--password", type=str, default=None, help="登录密码")
     parser.add_argument(
-        "-l", "--list", type=str, default=None, help="要学习的课程ID列表, 以 , 分隔"
+        "-l", "--list", type=str, default=None, help="要学习的课程ID或班级ID列表(支持 课程ID:班级ID), 以 , 分隔"
     )
     parser.add_argument(
-        "-s", "--speed", type=float, default=1.0, help="播放倍速（1 为原速，最大 2）"
-    )
-    parser.add_argument(
-        "-j", "--jobs", type=int, default=4, help="同时进行的章节数（1 为单任务，默认 4）"
+        "--use-tiku", action=argparse.BooleanOptionalAction, default=None,
+        help="是否使用已配置的题库做题，默认不使用；--no-use-tiku 可覆盖配置关闭题库",
     )
     parser.add_argument(
         "--video-mode",
         choices=["normal", "replay_all"],
         default="normal",
-        help="视频处理方式：normal 正常续播，replay_all 所有视频从头完整观看",
+        help="视频处理方式：normal 正常续播，replay_all 全部重看并自动继续本地进度",
+    )
+    parser.add_argument(
+        "--reset-replay-progress", action="store_true",
+        help="全部重看时重新开始本轮，清除本账号所选课程的本地重看记录",
+    )
+    parser.add_argument(
+        "--proxy", type=str, default=None,
+        help="网络代理地址，如 http://127.0.0.1:7890；不填则直连（默认忽略系统代理）",
     )
 
     parser.add_argument(
@@ -239,14 +209,16 @@ def load_config_from_file(config_path):
         common_config = dict(config.items("common"))
         # 处理course_list，将字符串转换为列表
         if "course_list" in common_config and common_config["course_list"]:
-            common_config["course_list"] = [item.strip() for item in common_config["course_list"].split(",") if
-                                            item.strip()]
-        # 处理speed，将字符串转换为浮点数
-        if "speed" in common_config:
-            common_config["speed"] = float(common_config["speed"])
-        if "jobs" in common_config:
-            common_config["jobs"] = int(common_config["jobs"])
+            common_config["course_list"] = _parse_course_list(common_config["course_list"])
+        if "speed" in common_config or "jobs" in common_config:
+            logger.warning("配置中的 jobs、speed 已停用，固定使用单任务和原速 1.0x")
+        common_config["speed"] = 1.0
+        common_config["jobs"] = 1
+        common_config["use_tiku"] = config.getboolean("common", "use_tiku", fallback=False)
         common_config["video_mode"] = validate_video_mode(common_config.get("video_mode", "normal"))
+        common_config["reset_replay_progress"] = config.getboolean(
+            "common", "reset_replay_progress", fallback=False
+        )
         # 处理notopen_action，设置默认值为retry
         if "notopen_action" not in common_config:
             common_config["notopen_action"] = "retry"
@@ -268,10 +240,6 @@ def load_config_from_file(config_path):
     # 检查并读取tiku节
     if config.has_section("tiku"):
         tiku_config = dict(config.items("tiku"))
-        # 处理数值类型转换
-        for key in ["delay", "cover_rate"]:
-            if key in tiku_config:
-                tiku_config[key] = float(tiku_config[key])
 
     # 检查并读取notification节
     if config.has_section("notification"):
@@ -286,14 +254,17 @@ def build_config_from_args(args):
         "use_cookies": args.use_cookies,
         "username": args.username,
         "password": args.password,
-        "course_list": [item.strip() for item in args.list.split(",") if item.strip()] if args.list else None,
-        "speed": args.speed or 1.0,
-        "jobs": args.jobs,
+        "course_list": _parse_course_list(args.list) if args.list else None,
+        "speed": 1.0,
+        "jobs": 1,
+        "use_tiku": bool(args.use_tiku),
         "video_mode": args.video_mode,
+        "reset_replay_progress": args.reset_replay_progress,
         "notopen_action": args.notopen_action or "retry",
         "retry_interval": args.retry_interval or 1.0,
         "add_learning_count": args.add_learning_count,
         "target_count": args.target_count,
+        "proxy": args.proxy,
     }
     return common_config, {}, {}
 
@@ -304,8 +275,14 @@ def init_config():
 
     if args.config:
         common_config, tiku_config, notification_config = load_config_from_file(args.config)
+        if args.reset_replay_progress:
+            common_config["reset_replay_progress"] = True
     else:
         common_config, tiku_config, notification_config = build_config_from_args(args)
+    if args.use_tiku is not None:
+        common_config["use_tiku"] = args.use_tiku
+    if args.proxy is not None:
+        common_config["proxy"] = args.proxy
     return common_config, tiku_config, notification_config, args.config
 
 
@@ -321,19 +298,36 @@ def init_chaoxing(common_config, tiku_config, config_path=None):
         password = input("请输入你的密码, 按回车确认\n密码:")
 
     account = Account(username, password)
+    # 配置项 proxy 为空表示直连（超星是国内站点，默认不再走系统代理）
+    SessionManager.set_proxy(common_config.get("proxy"))
+    return Chaoxing(account=account, tiku=DummyTiku(), query_delay=0)
+
+
+def configure_tiku(chaoxing, common_config, tiku_config, config_path=None):
+    """登录后按用户选择初始化题库，关闭时不读取默认题库或访问服务。"""
+    if not str_to_bool(common_config.get("use_tiku", False)):
+        chaoxing.tiku = DummyTiku()
+        chaoxing.kwargs["query_delay"] = 0
+        logger.info("未启用题库，将跳过章节测验和作业做题")
+        return
 
     # 设置题库
     tiku = Tiku.get_tiku_from_config(tiku_config, config_path=config_path)  # 载入题库
     tiku.init_tiku()  # 初始化题库
+    chaoxing.tiku = tiku
+    if tiku.DISABLE:
+        logger.warning("已选择使用题库，但题库配置缺失或不可用，做题任务将跳过；请检查 [tiku]")
+        return
 
-    # 获取查询延迟设置
+    # 默认 config.ini 和显式配置文件均使用实际载入的题库配置。
+    effective_config = tiku._conf or tiku_config
 
     # 检查大模型连接（如果使用的是大模型题库）
     # 根据配置文件中的 provider 判断是否为大模型题库
-    provider = tiku_config.get('provider', '')
+    provider = effective_config.get('provider', '')
     provider_list = [name.strip() for name in provider.split(',') if name.strip()]
     if any(name in ['AI', 'SiliconFlow'] for name in provider_list):
-        check_connection = tiku_config.get('check_llm_connection', 'true').lower() == 'true'
+        check_connection = effective_config.get('check_llm_connection', 'true').lower() == 'true'
         if check_connection:
             logger.info(f'正在验证大模型配置 (provider={provider})...')
             if not tiku.check_llm_connection():
@@ -344,12 +338,8 @@ def init_chaoxing(common_config, tiku_config, config_path=None):
                     raise RuntimeError('用户取消运行')
                 logger.info('用户选择继续运行...')
 
-    query_delay = tiku_config.get("delay", 0)
-
-    # 实例化超星API
-    chaoxing = Chaoxing(account=account, tiku=tiku, query_delay=query_delay)
-
-    return chaoxing
+    chaoxing.kwargs["query_delay"] = float(effective_config.get("delay", 0))
+    logger.info("已启用题库：{}", tiku.name)
 
 
 def process_job(
@@ -361,31 +351,35 @@ def process_job(
         replay_all_videos: bool = False,
 ) -> StudyResult:
     """处理单个任务点"""
-    # 视频任务
+    speed = 1.0  # 保留内部调用签名，播放速度固定为原速。
+    # 视频/音频任务
     if job["type"] == "video":
         logger.trace(f"识别到视频任务, 任务章节: {course['title']} 任务ID: {job['jobid']}")
         video_job = job
         if replay_all_videos:
             video_job = dict(job)
             video_job["playTime"] = 0
-            logger.info("全部重看模式：从 0 秒开始观看：{}", video_job.get("name", "未命名视频"))
-        # 超星的接口没有返回当前任务是否为Audio音频任务
+        primary_type = infer_media_type(video_job)
+        fallback_type = "Audio" if primary_type == "Video" else "Video"
         video_result = chaoxing.study_video(
             course,
             video_job,
             job_info,
             _speed=speed,
-            _type="Video",
+            _type=primary_type,
             _force_full_playback=replay_all_videos,
         )
         if video_result.is_failure():
-            logger.warning("当前任务非视频任务, 正在尝试音频任务解码")
+            if fallback_type == "Audio":
+                logger.warning("当前任务非视频任务, 正在尝试音频任务解码")
+            else:
+                logger.warning("音频任务解码失败, 正在尝试视频任务解码")
             video_result = chaoxing.study_video(
                 course,
                 video_job,
                 job_info,
                 _speed=speed,
-                _type="Audio",
+                _type=fallback_type,
                 _force_full_playback=replay_all_videos,
             )
         if video_result.is_failure():
@@ -458,10 +452,11 @@ class ChapterTask:
 class JobProcessor:
     def __init__(self, chaoxing: Chaoxing, tasks: list[ChapterTask], config: dict[str, Any]):
         """初始化任务处理器."""
-        config["jobs"] = validate_jobs(config.get("jobs", 4))
+        config["jobs"] = 1
+        config["speed"] = 1.0
 
         self.chaoxing = chaoxing
-        self.speed = config["speed"]
+        self.speed = 1.0
         self.replay_all_videos = validate_video_mode(config.get("video_mode", "normal")) == "replay_all"
         self.max_tries = 5
         self.tasks = tasks
@@ -470,11 +465,19 @@ class JobProcessor:
         self.retry_queue: PriorityQueue[ChapterTask] = PriorityQueue()
         self.wait_queue: PriorityQueue[ChapterTask] = PriorityQueue()
         self.threads: list[threading.Thread] = []
-        self.worker_num = config["jobs"]
+        self.worker_num = 1
         self.config = config
         self.retry_interval = config.get("retry_interval", 1.0)
 
     def run(self):
+        if str_to_bool(self.config.get("reset_replay_progress", False)):
+            if not self.replay_all_videos:
+                raise InputFormatError("重新开始本轮仅适用于全部重看模式")
+            self.chaoxing.replay_progress.reset_courses(
+                self.chaoxing.get_uid(), [task.course for task in self.tasks]
+            )
+            logger.info("已清除本账号所选课程的本地重看记录，本轮从 0 秒开始")
+
         for task in self.tasks:
             self.task_queue.put(task)
 
@@ -499,13 +502,29 @@ class JobProcessor:
                 logger.info("Queue shut down")
                 return
 
-            task.result = process_chapter(
-                self.chaoxing,
-                task.course,
-                task.point,
-                self.speed,
-                self.replay_all_videos,
-            )
+            try:
+                task.result = process_chapter(
+                    self.chaoxing,
+                    task.course,
+                    task.point,
+                    self.speed,
+                    self.replay_all_videos,
+                )
+            except Exception as e:
+                # 网络抖动等异常不应直接打死工作线程：线程一退出，队列永远 join 不完，
+                # 整个程序就会静默卡死。这里转成普通的失败重试。
+                task.tries += 1
+                logger.error(
+                    f"章节处理异常 {task.course['title']} - {task.point['title']} "
+                    f"({type(e).__name__}: {e})，第 {task.tries}/{self.max_tries} 次尝试"
+                )
+                if task.tries >= self.max_tries:
+                    self.failed_tasks.append(task)
+                    self.task_queue.task_done()
+                else:
+                    self.retry_queue.put(task)
+                time.sleep(min(self.retry_interval * task.tries, 30))
+                continue
 
             match task.result:
                 case ChapterResult.SUCCESS:
@@ -637,36 +656,252 @@ def process_course(chaoxing: Chaoxing, course: dict[str, Any], config: dict):
     tqdm.format_sizeof = _old_format_sizeof
 
 
-def filter_courses(all_course, course_list):
-    """过滤要学习的课程"""
-    if not course_list:
-        # 手动输入要学习的课程ID列表
-        print("*" * 10 + "课程列表" + "*" * 10)
-        for course in all_course:
-            print(f"ID: {course['courseId']} 班级ID: {course['clazzId']} 课程名: {course['title']}")
-        print("*" * 28)
-        print("提示: 同一 courseId 下若存在多个班级, 将分别完成。")
+def _deduplicate_courses(courses: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    deduped = []
+    seen_keys = set()
+    for course in courses:
+        key = (str(course.get("courseId", "")), str(course.get("clazzId", "")))
+        if key not in seen_keys:
+            deduped.append(course)
+            seen_keys.add(key)
+    return deduped
+
+
+def _parse_course_list(raw_value: Any) -> list[str]:
+    if raw_value is None:
+        return []
+    if isinstance(raw_value, str):
+        raw_items = [raw_value]
+    else:
+        raw_items = [str(item) for item in raw_value if item is not None]
+
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        normalized = item.replace("，", ",").replace("、", ",").replace("；", ",").replace(";", ",")
+        for part in re.split(r"[,\s]+", normalized):
+            token = part.strip()
+            if token and token not in seen:
+                tokens.append(token)
+                seen.add(token)
+    return tokens
+
+
+def _format_course_label(course: dict[str, Any]) -> str:
+    parts = [
+        f"ID: {course.get('courseId', '')}",
+        f"班级ID: {course.get('clazzId', '')}",
+        f"课程名: {course.get('title', '')}",
+    ]
+    teacher = str(course.get("teacher", "") or "").strip()
+    desc = str(course.get("desc", "") or "").strip()
+    if teacher:
+        parts.append(f"教师: {teacher}")
+    if desc:
+        parts.append(f"说明: {desc}")
+    return " ".join(parts)
+
+
+def _match_courses(
+    all_course: list[dict[str, Any]],
+    tokens: list[str],
+    allow_index: bool = False,
+) -> tuple[list[dict[str, Any]], list[str], list[tuple[str, str, list[dict[str, Any]]]]]:
+    """按 token 匹配课程，支持 课程ID:班级ID、课程ID、班级ID 及（交互模式下的）列表序号。"""
+    matched: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    unmatched: list[str] = []
+    token_groups: list[tuple[str, str, list[dict[str, Any]]]] = []
+
+    for token in tokens:
+        target_course_id = token
+        target_clazz_id: str | None = None
+        for sep in (":", "：", "/"):
+            if sep in token:
+                left, right = token.split(sep, 1)
+                target_course_id = left.strip()
+                target_clazz_id = right.strip()
+                break
+
+        match_kind = ""
+        token_matched: list[dict[str, Any]] = []
+
+        if target_clazz_id is not None:
+            match_kind = "pair"
+            token_matched = [
+                c
+                for c in all_course
+                if str(c.get("courseId", "")) == target_course_id
+                and str(c.get("clazzId", "")) == target_clazz_id
+            ]
+        else:
+            by_course = [c for c in all_course if str(c.get("courseId", "")) == token]
+            if by_course:
+                match_kind = "courseId"
+                token_matched = by_course
+            else:
+                by_clazz = [c for c in all_course if str(c.get("clazzId", "")) == token]
+                if by_clazz:
+                    match_kind = "clazzId"
+                    token_matched = by_clazz
+                elif allow_index:
+                    idx_str = token[1:] if token.startswith("#") else token
+                    if idx_str.isdigit():
+                        idx_num = int(idx_str)
+                        if 1 <= idx_num <= len(all_course):
+                            match_kind = "index"
+                            token_matched = [all_course[idx_num - 1]]
+
+        deduped_group = _deduplicate_courses(token_matched)
+        if deduped_group:
+            token_groups.append((token, match_kind, deduped_group))
+            for course in deduped_group:
+                key = (str(course.get("courseId", "")), str(course.get("clazzId", "")))
+                if key not in seen_keys:
+                    matched.append(course)
+                    seen_keys.add(key)
+        else:
+            unmatched.append(token)
+
+    return matched, unmatched, token_groups
+
+
+def _narrow_multi_clazz_selection(
+    course_id: str,
+    candidates: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """当一个课程ID对应多个班级时，交互式让用户精确挑选其中一个或多个班级。"""
+    title = candidates[0].get("title", "")
+    print(f"课程《{title}》(课程ID: {course_id}) 下存在 {len(candidates)} 个不同班级：")
+    for idx, course in enumerate(candidates, start=1):
+        extra = []
+        teacher = str(course.get("teacher", "") or "").strip()
+        desc = str(course.get("desc", "") or "").strip()
+        if teacher:
+            extra.append(f"教师: {teacher}")
+        if desc:
+            extra.append(f"说明: {desc}")
+        suffix = (" " + " ".join(extra)) if extra else ""
+        print(f"  [{idx}] 班级ID: {course.get('clazzId', '')}{suffix}")
+
+    while True:
         try:
-            course_list = input(
-                "请输入想要学习的课程列表,以逗号分隔,例: 2151141,189191,198198\n"
-            ).split(",")
+            sub_raw = input(
+                "请输入要学习的班级序号或班级ID（多个用逗号分隔，直接回车或输入 all 选择以上全部班级）: "
+            )
         except Exception as e:
             raise InputFormatError("输入格式错误") from e
 
-    # 筛选需要学习的课程
-    course_task = []
-    seen_keys = set()
-    for course in all_course:
-        key = (course["courseId"], course["clazzId"])
-        if course["courseId"] in course_list and key not in seen_keys:
-            course_task.append(course)
-            seen_keys.add(key)
-    
-    # 如果没有指定课程，则学习所有课程
-    if not course_task:
-        course_task = all_course
+        sub_tokens = _parse_course_list(sub_raw)
+        if not sub_tokens or (len(sub_tokens) == 1 and sub_tokens[0].lower() == "all"):
+            return candidates
 
-    return course_task
+        chosen: list[dict[str, Any]] = []
+        seen_sub: set[str] = set()
+        bad_sub: list[str] = []
+
+        for st in sub_tokens:
+            picked = next(
+                (c for c in candidates if str(c.get("clazzId", "")) == st),
+                None,
+            )
+            if picked is None:
+                idx_str = st[1:] if st.startswith("#") else st
+                if idx_str.isdigit():
+                    idx_num = int(idx_str)
+                    if 1 <= idx_num <= len(candidates):
+                        picked = candidates[idx_num - 1]
+            if picked is not None:
+                clid = str(picked.get("clazzId", ""))
+                if clid not in seen_sub:
+                    chosen.append(picked)
+                    seen_sub.add(clid)
+            else:
+                bad_sub.append(st)
+
+        if bad_sub:
+            print(f"未识别的班级选择: {', '.join(bad_sub)}，请重新输入。")
+            continue
+        if chosen:
+            return chosen
+
+
+def filter_courses(all_course, course_list):
+    """过滤要学习的课程"""
+    if not all_course:
+        return []
+
+    tokens = _parse_course_list(course_list)
+    if tokens:
+        course_task, unmatched, _ = _match_courses(all_course, tokens, allow_index=False)
+        if unmatched:
+            if not course_task:
+                raise InputFormatError(
+                    f"未匹配到任何课程: {', '.join(unmatched)}；请核对课程ID/班级ID后重试"
+                )
+            logger.warning("以下课程ID/班级ID未在课程列表中找到，已忽略: {}", ", ".join(unmatched))
+        return course_task
+
+    # 手动输入要学习的课程ID列表
+    print("*" * 10 + "课程列表" + "*" * 10)
+    for idx, course in enumerate(all_course, start=1):
+        print(f"[{idx}] {_format_course_label(course)}")
+    print("*" * 28)
+    print(
+        "提示: 可输入 序号(如 1)、课程ID、班级ID 或 课程ID:班级ID，多个用逗号分隔；"
+        "同一 courseId 下有多个班级时可继续挑选具体班级。"
+    )
+
+    while True:
+        try:
+            raw_input = input(
+                "请输入想要学习的课程列表,以逗号分隔（直接回车学习全部课程）,例: 1,2151141,152857865\n"
+            )
+        except Exception as e:
+            raise InputFormatError("输入格式错误") from e
+
+        interactive_tokens = _parse_course_list(raw_input)
+        if not interactive_tokens:
+            return _deduplicate_courses(all_course)
+
+        course_task, unmatched, token_groups = _match_courses(
+            all_course, interactive_tokens, allow_index=True
+        )
+        if unmatched:
+            for bad_token in unmatched:
+                print(f"未找到课程 \"{bad_token}\"，请核对上方序号、课程ID或班级ID。")
+
+            if not course_task:
+                print("未匹配到任何课程，不会自动切换为全部课程，请重新输入（直接回车则学习全部课程）。")
+                continue
+
+            print(
+                "已匹配到 {} 门课程: {}".format(
+                    len(course_task),
+                    ", ".join(f"{c['title']}({c['courseId']}/{c['clazzId']})" for c in course_task),
+                )
+            )
+            try:
+                confirm = input("存在未匹配的输入，是否重新输入？(y 重新输入 / n 仅继续已匹配课程): ").strip().lower()
+            except Exception as e:
+                raise InputFormatError("输入格式错误") from e
+            if confirm not in {"n", "no", "否"}:
+                continue
+
+        final_courses: list[dict[str, Any]] = []
+        seen_final: set[tuple[str, str]] = set()
+        for token, match_kind, group in token_groups:
+            selected_group = (
+                _narrow_multi_clazz_selection(token, group)
+                if match_kind == "courseId" and len(group) > 1
+                else group
+            )
+            for course in selected_group:
+                key = (str(course.get("courseId", "")), str(course.get("clazzId", "")))
+                if key not in seen_final:
+                    final_courses.append(course)
+                    seen_final.add(key)
+        return final_courses
 
 
 def format_time(num, suffix='', divisor=''):
@@ -688,9 +923,8 @@ def main():
         # 初始化配置
         common_config, tiku_config, notification_config, config_path = init_config()
 
-        # 强制播放按照配置文件调节
-        common_config["speed"] = min(2.0, max(1.0, common_config.get("speed", 1.0)))
-        common_config["jobs"] = validate_jobs(common_config.get("jobs", 4))
+        common_config["speed"] = 1.0
+        common_config["jobs"] = 1
         common_config["video_mode"] = validate_video_mode(common_config.get("video_mode", "normal"))
         common_config["notopen_action"] = common_config.get("notopen_action", "retry")
         
@@ -714,6 +948,8 @@ def main():
 
         if interactive_runtime_options:
             prompt_runtime_options(common_config)
+        configure_tiku(chaoxing, common_config, tiku_config, config_path=config_path)
+        logger.info("任务执行方式：单任务，视频、音频和直播固定原速 1.0x")
 
         # 获取所有的课程列表
         all_course = chaoxing.get_course_list()
@@ -723,6 +959,14 @@ def main():
 
         # 开始学习
         logger.info(f"课程列表过滤完毕, 当前课程任务数量: {len(course_task)}")
+        if course_task:
+            logger.info(
+                "将按顺序学习以下课程: {}",
+                " | ".join(
+                    f"{c.get('title', '未命名课程')}({c.get('courseId', '')}/{c.get('clazzId', '')})"
+                    for c in course_task
+                ),
+            )
 
         _old_format_sizeof = tqdm.format_sizeof
         tqdm.format_sizeof = format_time
@@ -730,14 +974,23 @@ def main():
         tasks = []
         for course in course_task:
             logger.info(f"正在读取课程章节: {course['title']}")
-            point_list = chaoxing.get_course_point(
-                course["courseId"], course["clazzId"], course["cpi"]
-            )
-            for i, point in enumerate(point_list["points"]):
-                task = ChapterTask(point=point, index=i, course=course)
+            try:
+                point_list = chaoxing.get_course_point(
+                    course["courseId"], course["clazzId"], course["cpi"]
+                )
+            except Exception as e:
+                # 单个课程的章节读取失败（网络抖动、代理异常等）不应中断整轮任务
+                logger.error(
+                    f"读取课程章节失败，已跳过该课程: {course['title']} "
+                    f"({type(e).__name__}: {e})"
+                )
+                continue
+            for point in point_list["points"]:
+                # 使用全局递增索引，避免多门课程的章节因 index 从 0 重置而在 PriorityQueue 中交叉执行
+                task = ChapterTask(point=point, index=len(tasks), course=course)
                 tasks.append(task)
 
-        # 全局并发执行所有课程的任务点
+        # 全局依次执行所有课程的任务点
         p = JobProcessor(chaoxing, tasks, common_config)
         p.run()
 

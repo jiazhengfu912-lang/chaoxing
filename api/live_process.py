@@ -24,10 +24,8 @@ class LiveProcessor:
             logger.error(f"解析直播时长失败: {str(e)}")
             return False
 
-        # 根据播放速度调整所需时间
-        adjusted_duration = duration / speed
-        total_minutes = (int(adjusted_duration) + 59) // 60  # 转换为分钟（向上取整）
-        logger.info(f"开始刷取直播'{live.name}'，总时长{total_minutes}分钟（已根据倍速调整）")
+        total_minutes = (int(duration) + 59) // 60  # 转换为分钟（向上取整）
+        logger.info(f"开始刷取直播'{live.name}'，总时长{total_minutes}分钟（原速）")
 
         # 循环提交时长（每59秒一次，模拟持续观看）
         for i in range(total_minutes):
@@ -39,9 +37,7 @@ class LiveProcessor:
                 time.sleep(5)
                 live.do_finish()
 
-            # 根据倍速调整间隔时间
-            sleep_time = 59 / speed
-            time.sleep(sleep_time)
+            time.sleep(59)
 
         logger.success(f"直播'{live.name}'时长刷取完成")
         return True

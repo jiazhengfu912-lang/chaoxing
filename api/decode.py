@@ -256,12 +256,12 @@ def _process_attachment_cards(
             video_name = property_data.get("name") or property_data.get("title") or "未命名视频"
             if card.get("isPassed", False):
                 if include_completed_videos:
-                    logger.info(f"视频已观看，将从头重新观看：{video_name}")
+                    logger.info(f"视频已观看，将检查本地重看进度：{video_name}")
                 else:
                     logger.info(f"视频已观看：{video_name}")
             else:
                 if include_completed_videos:
-                    logger.info(f"视频将从头观看：{video_name}")
+                    logger.info(f"视频待重看，将检查本地重看进度：{video_name}")
                 else:
                     logger.info(f"视频未观看，将开始观看：{video_name}")
 
@@ -357,16 +357,18 @@ def _process_read_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 def _process_video_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """处理视频类型任务"""
     try:
+        property_data = card.get("property", {})
         return {
             "type": "video",
             "jobid": card.get("jobid", ""),
-            "name": card.get("property", {}).get("name", ""),
+            "name": property_data.get("name", ""),
+            "module": property_data.get("module", ""),
             "otherinfo": card.get("otherInfo", ""),
             "mid": card["mid"],  # 必须字段，如果不存在会抛出异常
             "objectid": card.get("objectId", ""),
             "aid": card.get("aid", ""),
             "playTime": card.get("playTime", 0),
-            "rt": card.get("property", {}).get("rt", ""),
+            "rt": property_data.get("rt", ""),
             "attDuration": card.get("attDuration", ""),
             "attDurationEnc": card.get("attDurationEnc", ""),
             "videoFaceCaptureEnc": card.get("videoFaceCaptureEnc", ""),
